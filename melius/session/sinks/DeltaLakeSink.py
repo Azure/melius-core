@@ -240,7 +240,8 @@ class DeltaLakeSink(AdlsGen2Sink):
 
         Args:
             columns: Dictionary of column_name -> spark_type_string
-                     (e.g. {"new_col": "STRING", "score": "DOUBLE"})
+                     (e.g. {"new_col": "STRING", "score": "DOUBLE"}).
+                     Column names must match [A-Za-z_][A-Za-z0-9_]*.
         """
         connector = self.getStorageConnector()
         connector.addColumnsToTable(

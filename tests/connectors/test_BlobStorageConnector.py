@@ -1,8 +1,9 @@
 import pytest
 import pathlib
-from unittest.mock import patch, Mock, call
+from unittest.mock import patch, MagicMock, Mock, call
 from datetime import timedelta, datetime
 from io import UnsupportedOperation
+from pyspark.sql import Column
 from melius.connectors.BlobStorageConnector import BlobStorageConnector
 from melius.libraries.Constants import FileTypes, KnownStrings
 from tests.mockclasses.dbutilsmock import dbutilsmock
@@ -451,6 +452,53 @@ class TestBlobStorageConnectorDataOperations:
         assert result == mock_df
         mock_df.filter.assert_called_once_with("timestamp > '2023-01-01'")
         mock_format.load.assert_called_with('/test/path')
+
+    @patch('melius.libraries.Utility.Utils')
+    def test_loadDeltaTable_accepts_column_without_testing_its_truth_value(self, utils, blobStorageConnectorInstance):
+        predicate = MagicMock(spec=Column)
+        predicate.__bool__.side_effect = ValueError('Column has no truth value')
+        df = utils.getSqlContext.return_value.read.format.return_value.load.return_value
+
+        assert blobStorageConnectorInstance.loadDeltaTable('path', filter=predicate) is df.filter.return_value
+        df.filter.assert_called_once_with(predicate)
+
+    @patch('melius.connectors.BlobStorageConnector.F')
+    def test_hasDataAfter_uses_literal_and_quoted_identifier(self, functions, blobStorageConnectorInstance):
+        predicate = MagicMock(spec=Column)
+        functions.col.return_value.__gt__.return_value = predicate
+        df = Mock()
+        df.rdd.isEmpty.return_value = False
+
+        with patch.object(blobStorageConnectorInstance, 'loadDeltaTable', return_value=df) as load:
+            result = blobStorageConnectorInstance.hasDataAfter('/path', 'event.time', "O'Brien")
+
+        functions.col.assert_called_once_with('`event.time`')
+        functions.lit.assert_called_once_with("O'Brien")
+        load.assert_called_once_with('/path', filter=predicate)
+        assert result is True
+
+    @patch('melius.connectors.BlobStorageConnector.F')
+    def test_getFirstIngestionDateTimeOfDeltaTableSince_uses_literal_and_quoted_identifier(
+        self, functions, blobStorageConnectorInstance
+    ):
+        column = MagicMock(spec=Column)
+        predicate = MagicMock(spec=Column)
+        column.__gt__.return_value = predicate
+        functions.col.return_value = column
+        df = Mock()
+        df.agg.return_value.collect.return_value = [[datetime(2023, 1, 1)]]
+
+        with patch.object(blobStorageConnectorInstance, 'loadDeltaTable', return_value=df) as load:
+            result = blobStorageConnectorInstance.getFirstIngestionDateTimeOfDeltaTableSince(
+                '/path', 'event.time', "O'Brien"
+            )
+
+        functions.col.assert_called_once_with('`event.time`')
+        functions.lit.assert_called_once_with("O'Brien")
+        load.assert_called_once_with('/path', filter=predicate)
+        functions.min.assert_called_once_with(column)
+        df.agg.assert_called_once_with(functions.min.return_value)
+        assert result == datetime(2023, 1, 1)
 
     @patch('melius.libraries.Utility.Utils')
     @patch('melius.connectors.BlobStorageConnector.DatabricksHelper')
@@ -1087,13 +1135,150 @@ class TestBlobStorageConnectorDeltaOperations:
         mock_df.schema = 'schema'
         mock_df.rdd.isEmpty.return_value = False
 
-        with patch.object(connector, 'existsPath', return_value=False), \
-             patch.object(connector, 'ensureDeltaTableForWrite') as mock_overwrite:
+        with patch.object(connector, 'ensureDeltaTableForWrite', return_value=None) as ensure, \
+             patch.object(connector, 'overwriteDeltaTable') as overwrite:
 
             connector.mergeDeltaTable(mock_df, '/test/path', ['id'], ['name'])
 
-            # Since the input path already starts with root path, it should remain the same
-            mock_overwrite.assert_called_once_with('/test/path', 'schema')
+            ensure.assert_called_once_with('/test/path', 'schema')
+            overwrite.assert_called_once_with(mock_df, '/test/path')
+
+    @patch('melius.connectors.BlobStorageConnector.F')
+    def test_merge_uses_qualified_columns_for_keys_and_updates(self, functions, blobStorageConnectorInstance):
+        connector = blobStorageConnectorInstance
+        source = Mock()
+        source.rdd.isEmpty.return_value = False
+        target = Mock()
+        columns = {name: MagicMock(spec=Column) for name in ('t.`key.id`', 's.`key.id`', 's.`new score`')}
+        functions.col.side_effect = columns.__getitem__
+        comparison = columns['t.`key.id`'].__eq__.return_value = Mock(spec=Column)
+        merge = target.alias.return_value.merge
+
+        with patch.object(connector, 'ensureDeltaTableForWrite', return_value=target):
+            connector.mergeDeltaTableWithUpdateCols(source, '/path', ['key.id'], ['new score'])
+
+        merge.assert_called_once_with(source.alias.return_value, comparison)
+        update = merge.return_value.whenMatchedUpdate
+        update.assert_called_once_with(set={'`new score`': columns['s.`new score`']})
+        update.return_value.whenNotMatchedInsertAll.return_value.execute.assert_called_once_with()
+
+    @patch('melius.connectors.BlobStorageConnector.F')
+    def test_new_data_filter_uses_literal_bounds(self, functions, blobStorageConnectorInstance):
+        connector = blobStorageConnectorInstance
+        source = Mock()
+        source.columns = ['event.time', 'id']
+        source.rdd.isEmpty.return_value = False
+        source.agg.return_value.collect.return_value = [{'min_time': "O'Brien", 'max_time': 'Z'}]
+        time_col = MagicMock(spec=Column)
+        functions.col.return_value = time_col
+        lower = time_col.__ge__.return_value = MagicMock(spec=Column)
+        upper = time_col.__le__.return_value = MagicMock(spec=Column)
+        target = Mock()
+        target.rdd.isEmpty.return_value = False
+
+        with patch.object(connector, 'loadDeltaTable', return_value=target) as load:
+            result = connector.getNewDataOnlyAgainstDeltaLake(source, '/path', ['id'], 'event.time')
+
+        assert functions.lit.call_args_list == [call("O'Brien"), call('Z')]
+        functions.col.assert_any_call('`event.time`')
+        lower.__and__.assert_called_once_with(upper)
+        load.assert_called_once_with('/path', filter=lower.__and__.return_value)
+        source.join.assert_called_once_with(target.select.return_value, ['id'], 'left_anti')
+        assert result is source.join.return_value
+
+    @patch('melius.connectors.BlobStorageConnector.Utils')
+    def test_add_columns_uses_quoted_names_and_rendered_type(self, utils, blobStorageConnectorInstance):
+        spark = utils.getSparkSession.return_value
+        parser = spark._jsparkSession.sessionState.return_value.sqlParser.return_value
+        data_type = parser.parseDataType.return_value
+        data_type.json.return_value = '{"type":"array","elementType":"string","containsNull":true}'
+        data_type.sql.return_value = 'ARRAY<STRING>'
+
+        blobStorageConnectorInstance.addColumnsToTable('/delta`path', {'new_score': 'array<string>'})
+
+        parser.parseDataType.assert_called_once_with('array<string>')
+        spark.sql.assert_called_once_with('ALTER TABLE delta.`/delta``path` ADD COLUMNS (`new_score` ARRAY<STRING>)')
+
+    @pytest.mark.parametrize('name', ['new.score', 'new score', 'new-score', '1score', 'score`) ', '${system:SQL}'])
+    @patch('melius.connectors.BlobStorageConnector.Utils')
+    def test_add_columns_rejects_names_outside_allowlist_before_ddl(self, utils, name, blobStorageConnectorInstance):
+        spark = utils.getSparkSession.return_value
+
+        with pytest.raises(ValueError, match='Delta column names must start with a letter or underscore'):
+            blobStorageConnectorInstance.addColumnsToTable('/path', {name: 'STRING'})
+
+        spark.sql.assert_not_called()
+
+    @patch('melius.connectors.BlobStorageConnector.Utils')
+    def test_add_columns_validates_all_types_before_altering_table(self, utils, blobStorageConnectorInstance):
+        spark = utils.getSparkSession.return_value
+        parser = spark._jsparkSession.sessionState.return_value.sqlParser.return_value
+        valid_type = Mock()
+        valid_type.json.return_value = '"string"'
+        valid_type.sql.return_value = 'STRING'
+        parser.parseDataType.side_effect = [valid_type, ValueError('unknown data type')]
+
+        with pytest.raises(ValueError, match='unknown data type'):
+            blobStorageConnectorInstance.addColumnsToTable('/path', {'first': 'string', 'second': 'not_a_type'})
+
+        spark.sql.assert_not_called()
+
+    @patch('melius.connectors.BlobStorageConnector.Utils')
+    def test_add_columns_rejects_metadata_inside_nested_types(self, utils, blobStorageConnectorInstance):
+        spark = utils.getSparkSession.return_value
+        parser = spark._jsparkSession.sessionState.return_value.sqlParser.return_value
+        data_type = parser.parseDataType.return_value
+        data_type.json.return_value = (
+            '{"type":"array","elementType":{"type":"struct","fields":'
+            '[{"name":"label","type":"string","nullable":true,"metadata":{"comment":"Example"}}]},'
+            '"containsNull":true}'
+        )
+
+        with pytest.raises(ValueError, match='must not include nested field metadata'):
+            blobStorageConnectorInstance.addColumnsToTable('/path', {'data': "array<struct<label:string comment 'Example'>>"})
+
+        data_type.sql.assert_not_called()
+        spark.sql.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ('path', 'columns'),
+        [
+            ('/table/${env:SQL}', {'valid': 'STRING'}),
+            ('/table', {'valid': '${system:SQL}'}),
+        ],
+    )
+    @patch('melius.connectors.BlobStorageConnector.Utils')
+    def test_add_columns_rejects_spark_variable_substitution_before_ddl(
+        self, utils, path, columns, blobStorageConnectorInstance
+    ):
+        spark = utils.getSparkSession.return_value
+        data_type = spark._jsparkSession.sessionState.return_value.sqlParser.return_value.parseDataType.return_value
+        data_type.json.return_value = '"string"'
+        data_type.sql.return_value = 'STRING'
+
+        with pytest.raises(ValueError, match='Spark SQL variable substitution'):
+            blobStorageConnectorInstance.addColumnsToTable(path, columns)
+
+        spark.sql.assert_not_called()
+
+    @pytest.mark.parametrize('days', ['7', 7.5, True, -1, 0, 6])
+    @patch('melius.connectors.BlobStorageConnector.DeltaTable')
+    def test_vacuum_rejects_invalid_retention_before_opening_table(self, delta_table, days, blobStorageConnectorInstance):
+        with pytest.raises(ValueError, match='retentionDays must be an integer greater than or equal to 7'):
+            blobStorageConnectorInstance.vacuumDeltaLake('/path', retentionDays=days)
+
+        delta_table.forPath.assert_not_called()
+
+    @patch('melius.connectors.BlobStorageConnector.DeltaTable')
+    @patch('melius.connectors.BlobStorageConnector.Utils')
+    def test_vacuum_accepts_minimum_seven_day_retention(self, utils, delta_table, blobStorageConnectorInstance):
+        spark = utils.getSparkSession.return_value
+        delta_table.forPath.side_effect = RuntimeError('Reached Delta table lookup')
+
+        with pytest.raises(RuntimeError, match='Reached Delta table lookup'):
+            blobStorageConnectorInstance.vacuumDeltaLake('/path', retentionDays=7)
+
+        delta_table.forPath.assert_called_once_with(spark, '/path')
 
 
 class TestBlobStorageConnectorLoadOperations:
