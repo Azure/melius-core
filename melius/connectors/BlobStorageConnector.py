@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 from os import path
+import json
 import re
 from io import UnsupportedOperation
 from melius.libraries.Constants import FileTypes, KnownStrings
@@ -8,17 +9,49 @@ from melius.libraries.Utility import Utils
 from melius.libraries.AccessToken import AccessToken
 from melius.connectors.BaseConnector import BaseConnector
 from melius.libraries.DatabricksHelper import DatabricksHelper
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Union
 from azure.storage.filedatalake import (
     DataLakeServiceClient,
     FileSystemSasPermissions,
     generate_file_system_sas,
 )
 from functools import reduce
-from pyspark.sql import DataFrame
+from pyspark.sql import Column, DataFrame
 from delta.tables import DeltaTable
 from pyspark.sql.types import StructType
 from pyspark.sql import functions as F, types as T
+
+_DELTA_COLUMN_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _quote_identifier(name: str) -> str:
+    return f"`{name.replace('`', '``')}`"
+
+
+def _reject_spark_variable_substitution(value: str, label: str) -> None:
+    if "${" in value:
+        message = f'{label} must not contain Spark SQL variable substitution syntax.'
+        Logger.getInstance().writeError(message)
+        raise ValueError(message)
+
+
+def _has_field_metadata(data_type: Union[str, dict]) -> bool:
+    if isinstance(data_type, str):
+        return False
+    if data_type["type"] == "struct":
+        return any(field["metadata"] or _has_field_metadata(field["type"]) for field in data_type["fields"])
+    if data_type["type"] == "array":
+        return _has_field_metadata(data_type["elementType"])
+    if data_type["type"] == "map":
+        return _has_field_metadata(data_type["keyType"]) or _has_field_metadata(data_type["valueType"])
+    return False
+
+
+def _merge_key_condition(pkCols: List[str]) -> Column:
+    return reduce(
+        lambda left, right: left & right,
+        (F.col(f"t.{_quote_identifier(name)}") == F.col(f"s.{_quote_identifier(name)}") for name in pkCols),
+    )
 
 
 class BlobStorageConnector(BaseConnector):
@@ -289,8 +322,8 @@ class BlobStorageConnector(BaseConnector):
         '''
         Logger.getInstance().writeInfo(f'Checking if data exists in the delta table: {path} since {startTime}')
 
-        timeFilter = f"{columnName} > '{startTime}'"
-        df = self.loadDeltaTable(path, filter=timeFilter)
+        predicate = F.col(_quote_identifier(columnName)) > F.lit(startTime)
+        df = self.loadDeltaTable(path, filter=predicate)
 
         return not df.rdd.isEmpty()
 
@@ -306,16 +339,14 @@ class BlobStorageConnector(BaseConnector):
         '''
         Logger.getInstance().writeInfo(f'Getting the beginning of the delta table: {path} since {startTime}')
 
-        timeFilter = None
+        column = F.col(_quote_identifier(columnName))
+        predicate = None
         if startTime:
-            timeFilter = f"{columnName} > '{startTime}'"
+            predicate = column > F.lit(startTime)
 
-        df = self.loadDeltaTable(path, filter=timeFilter)
+        df = self.loadDeltaTable(path, filter=predicate)
 
-        from pyspark.sql.functions import col, min
-
-        # Assuming `df` is your DataFrame and columnName is the column you want the minimum value of
-        return df.agg(min(col(columnName))).collect()[0][0]
+        return df.agg(F.min(column)).collect()[0][0]
 
     def getLastIngestionDateTimeOfDeltaTable(self, path: str, columnName: str) -> datetime:
         '''
@@ -328,13 +359,13 @@ class BlobStorageConnector(BaseConnector):
         # Assuming `df` is your DataFrame and `columnName` is the column you want the maximum value of
         return df.agg(F.max(F.col(columnName))).collect()[0][0]
 
-    def loadDeltaTable(self, path: str, filter: str=None, autoRepartition: bool = False) -> DataFrame:
+    def loadDeltaTable(self, path: str, filter: Union[str, Column] = None, autoRepartition: bool = False) -> DataFrame:
         '''
         Load a delta table
 
         arguments:
             path {str} -- file path relative to the root path of the storage account.
-            filter {str} -- optional filter for loading the delta table.
+            filter {str or Column} -- optional Column predicate or trusted SQL filter for loading the delta table.
                             e.g. "timestampCol >= '2021-01-01' AND timestampCol < '2021-02-01'"
             autoRepartition {bool} -- whether to auto repartition the dataframe based on the optimal partition count. Default is False.
         returns:
@@ -349,7 +380,7 @@ class BlobStorageConnector(BaseConnector):
 
         df = sqlContext.read.format("delta").load(path)
 
-        if filter:
+        if isinstance(filter, Column) or filter:
             Logger.getInstance().writeInfo(f'Applying filter: {filter}')
             df = df.filter(filter)
 
@@ -441,6 +472,11 @@ class BlobStorageConnector(BaseConnector):
         returns:
             str -- the absolute path of the delta table.
         '''
+        if type(retentionDays) is not int or retentionDays < 7:
+            message = 'retentionDays must be an integer greater than or equal to 7.'
+            Logger.getInstance().writeError(message)
+            raise ValueError(message)
+
         absolutePath = self.getAbsolutePath(path)
 
         Logger.getInstance().writeInfo(f'Vacuuming the delta table: {absolutePath}')
@@ -481,7 +517,7 @@ class BlobStorageConnector(BaseConnector):
 
         try:
             Logger.getInstance().writeInfo(f'DELETE for {absolutePath} with retention of {retentionDays} days')
-            cutoff = F.expr(f"current_timestamp() - INTERVAL {retentionDays} DAYS")
+            cutoff = F.current_timestamp() - F.make_dt_interval(days=F.lit(retentionDays))
             delta_tbl.delete(F.col(time_col) < cutoff)
             Logger.getInstance().writeInfo(f'VACUUM for {absolutePath} with retention of {retentionDays} days')
             deleted_files_df = delta_tbl.vacuum(retentionHours=24 * retentionDays)
@@ -603,14 +639,23 @@ class BlobStorageConnector(BaseConnector):
             Logger.getInstance().writeInfo(f'No data in dataframe to merge for delta table "{pathDeltaTable}".')
             return
 
+        if not pkCols:
+            message = 'Primary key columns must be provided for a Delta merge.'
+            Logger.getInstance().writeError(message)
+            raise ValueError(message)
+
         delta_target = self.ensureDeltaTableForWrite(pathDeltaTable, dataFrame.schema)
 
         if delta_target:
             Logger.getInstance().writeInfo(f'Merging delta table "{pathDeltaTable}" with source and target dataframes')
-            dt = delta_target.alias("t").merge(dataFrame.alias("s"), " AND ".join([f"t.{c}=s.{c}" for c in pkCols]))
+            dt = delta_target.alias("t").merge(dataFrame.alias("s"), _merge_key_condition(pkCols))
 
-            if condCols is not None and len(condCols) > 0:
-                dt = dt.whenMatchedUpdateAll(condition=" OR ".join([f"t.{f}<>s.{f}" for f in condCols]))
+            if condCols:
+                condition = reduce(
+                    lambda left, right: left | right,
+                    (F.col(f"t.{_quote_identifier(name)}") != F.col(f"s.{_quote_identifier(name)}") for name in condCols),
+                )
+                dt = dt.whenMatchedUpdateAll(condition=condition)
             dt.whenNotMatchedInsertAll().execute()
         else:
             Logger.getInstance().writeInfo(f'Creating a new delta table "{pathDeltaTable}" with source dataframe')
@@ -629,15 +674,19 @@ class BlobStorageConnector(BaseConnector):
             Logger.getInstance().writeInfo(f'No data in dataframe to merge for delta table "{pathDeltaTable}".')
             return
 
+        if not pkCols:
+            message = 'Primary key columns must be provided for a Delta merge.'
+            Logger.getInstance().writeError(message)
+            raise ValueError(message)
+
         delta_target = self.ensureDeltaTableForWrite(pathDeltaTable, dataFrame.schema)
 
         if delta_target:
             Logger.getInstance().writeInfo(f'Merging delta table "{pathDeltaTable}" with custom update columns: {updateCols}')
-            merge_condition = " AND ".join([f"t.{c}=s.{c}" for c in pkCols])
-            update_set = {c: f"s.{c}" for c in updateCols}
+            update_set = {_quote_identifier(name): F.col(f"s.{_quote_identifier(name)}") for name in updateCols}
 
             (delta_target.alias("t")
-             .merge(dataFrame.alias("s"), merge_condition)
+             .merge(dataFrame.alias("s"), _merge_key_condition(pkCols))
              .whenMatchedUpdate(set=update_set)
              .whenNotMatchedInsertAll()
              .execute())
@@ -683,14 +732,41 @@ class BlobStorageConnector(BaseConnector):
         Add columns to an existing Delta table via ALTER TABLE ADD COLUMNS.
 
         path {str} -- file path relative to the root path of the storage account.
-        columns {dict} -- dictionary of column_name -> spark_type_string (e.g. {"col1": "STRING", "col2": "DOUBLE"}).
+        columns {dict} -- dictionary of top-level column names to Spark data type strings without field metadata
+                         (e.g. {"col1": "STRING", "col2": "DOUBLE"}). Column names must match
+                         [A-Za-z_][A-Za-z0-9_]*.
         '''
+        if not columns:
+            return
+
         absolutePath = self.getAbsolutePath(path)
         spark = Utils.getSparkSession()
 
+        # Parse a standalone data type, then render it from Spark's type model.
+        parser = spark._jsparkSession.sessionState().sqlParser()
+        definitions = []
         for col_name, col_type in columns.items():
-            Logger.getInstance().writeInfo(f'Adding column "{col_name}" ({col_type}) to delta table at {absolutePath}')
-            spark.sql(f"ALTER TABLE delta.`{absolutePath}` ADD COLUMNS ({col_name} {col_type})")
+            if not isinstance(col_name, str) or not col_name or not isinstance(col_type, str) or not col_type.strip():
+                message = 'Delta column names and data types must be non-empty strings.'
+                Logger.getInstance().writeError(message)
+                raise ValueError(message)
+            if not _DELTA_COLUMN_NAME_PATTERN.fullmatch(col_name):
+                message = 'Delta column names must start with a letter or underscore and contain only letters, digits, or underscores.'
+                Logger.getInstance().writeError(message)
+                raise ValueError(message)
+            _reject_spark_variable_substitution(col_type, 'Delta column data type')
+            data_type = parser.parseDataType(col_type)
+            # Spark's SQL rendering includes comments from nested struct fields.
+            if _has_field_metadata(json.loads(data_type.json())):
+                message = 'Delta column data types must not include nested field metadata.'
+                Logger.getInstance().writeError(message)
+                raise ValueError(message)
+            definitions.append((_quote_identifier(col_name), data_type.sql()))
+
+        _reject_spark_variable_substitution(absolutePath, 'Delta table path')
+        for column, data_type in definitions:
+            Logger.getInstance().writeInfo(f'Adding column {column} ({data_type}) to delta table at {absolutePath}')
+            spark.sql(f"ALTER TABLE delta.{_quote_identifier(absolutePath)} ADD COLUMNS ({column} {data_type})")
 
     def getNewDataOnlyAgainstDeltaLake(self, dataFrame: DataFrame, pathDeltaTable: str, pkCols: List[str], timeCol: str) -> DataFrame:
         '''
@@ -715,9 +791,10 @@ class BlobStorageConnector(BaseConnector):
             raise ValueError('Primary key columns must be provided for getting new data only against delta lake.')
 
         # Get the min and max of timeCol from dataFrame
+        time_column = F.col(_quote_identifier(timeCol))
         time_range = dataFrame.agg(
-            F.min(F.col(timeCol)).alias("min_time"),
-            F.max(F.col(timeCol)).alias("max_time")
+            F.min(time_column).alias("min_time"),
+            F.max(time_column).alias("max_time")
         ).collect()[0]
 
         min_time = time_range["min_time"]
@@ -725,14 +802,16 @@ class BlobStorageConnector(BaseConnector):
 
         Logger.getInstance().writeInfo(f'Time range from dataFrame: {min_time} to {max_time}')
 
-        delta_target = self.loadDeltaTable(pathDeltaTable, filter=f"{timeCol} >= '{min_time}' AND {timeCol} <= '{max_time}'")
+        delta_target = self.loadDeltaTable(
+            pathDeltaTable, filter=(time_column >= F.lit(min_time)) & (time_column <= F.lit(max_time))
+        )
 
         if delta_target and not delta_target.rdd.isEmpty():
             Logger.getInstance().writeInfo(f'selecting new data by left anti join the delta table with the dataframe based on the primary key columns: {pkCols}')
 
             # Spark 4.0: Better anti-join with runtime filter
             newData = dataFrame.join(
-                delta_target.select(*pkCols),  # If small enough
+                delta_target.select(*(F.col(_quote_identifier(name)) for name in pkCols)),  # If small enough
                 pkCols,
                 "left_anti"
             )
